@@ -22,6 +22,7 @@ const SETTINGS_KEY = 'fogao-settings-v1'
 const PRODUCTS_KEY = 'fogao-products-v1'
 const SALES_KEY = 'fogao-sales-history-v1'
 const CLOSINGS_KEY = 'fogao-closings-v1'
+const FINANCIAL_HISTORY_RESET_KEY = 'fogao-financial-history-reset-v1'
 const CLOSED_TABLES_KEY = 'fogao-closed-tables-v1'
 const RESERVATIONS_KEY = 'fogao-reservations-v1'
 const SESSION_DURATION_MS = 12 * 60 * 60 * 1000
@@ -334,6 +335,9 @@ export default function App() {
     const localClosings = readStored(CLOSINGS_KEY, [])
     const localClosedTables = readStored(CLOSED_TABLES_KEY, [])
     const localReservations = readStored(RESERVATIONS_KEY, [])
+    const financialHistoryResetAt = String(remote.financialHistoryResetAt || '')
+    const useRemoteFinancialHistory = Boolean(financialHistoryResetAt)
+    if (useRemoteFinancialHistory) localStorage.setItem(FINANCIAL_HISTORY_RESET_KEY, financialHistoryResetAt)
     const missingRemoteState = {}
 
     applyingRemoteRef.current = true
@@ -385,28 +389,28 @@ export default function App() {
     }
 
     if (Array.isArray(remote.salesHistory)) {
-      const salesHistory = remote.salesHistory.length ? remote.salesHistory : localSalesHistory
+      const salesHistory = useRemoteFinancialHistory ? remote.salesHistory : (remote.salesHistory.length ? remote.salesHistory : localSalesHistory)
       if (!isSameData(localSalesHistory, salesHistory)) writeStored(SALES_KEY, salesHistory)
-      if (fillMissing && !remote.salesHistory.length && Array.isArray(localSalesHistory) && localSalesHistory.length) missingRemoteState.salesHistory = localSalesHistory
+      if (fillMissing && !useRemoteFinancialHistory && !remote.salesHistory.length && Array.isArray(localSalesHistory) && localSalesHistory.length) missingRemoteState.salesHistory = localSalesHistory
     } else if (fillMissing && Array.isArray(localSalesHistory) && localSalesHistory.length) {
       missingRemoteState.salesHistory = localSalesHistory
     }
 
     if (Array.isArray(remote.closings)) {
-      const closings = remote.closings.length ? remote.closings : localClosings
+      const closings = useRemoteFinancialHistory ? remote.closings : (remote.closings.length ? remote.closings : localClosings)
       if (!isSameData(localClosings, closings)) writeStored(CLOSINGS_KEY, closings)
-      if (fillMissing && !remote.closings.length && Array.isArray(localClosings) && localClosings.length) missingRemoteState.closings = localClosings
+      if (fillMissing && !useRemoteFinancialHistory && !remote.closings.length && Array.isArray(localClosings) && localClosings.length) missingRemoteState.closings = localClosings
     } else if (fillMissing && Array.isArray(localClosings) && localClosings.length) {
       missingRemoteState.closings = localClosings
     }
 
     if (Array.isArray(remote.closedTablesHistory)) {
-      const closedTablesHistory = remote.closedTablesHistory.length ? remote.closedTablesHistory : localClosedTables
+      const closedTablesHistory = useRemoteFinancialHistory ? remote.closedTablesHistory : (remote.closedTablesHistory.length ? remote.closedTablesHistory : localClosedTables)
       if (!isSameData(localClosedTables, closedTablesHistory)) {
         writeStored(CLOSED_TABLES_KEY, closedTablesHistory)
         window.dispatchEvent(new Event('fogao-closed-tables-updated'))
       }
-      if (fillMissing && !remote.closedTablesHistory.length && Array.isArray(localClosedTables) && localClosedTables.length) missingRemoteState.closedTablesHistory = localClosedTables
+      if (fillMissing && !useRemoteFinancialHistory && !remote.closedTablesHistory.length && Array.isArray(localClosedTables) && localClosedTables.length) missingRemoteState.closedTablesHistory = localClosedTables
     } else if (fillMissing && Array.isArray(localClosedTables) && localClosedTables.length) {
       missingRemoteState.closedTablesHistory = localClosedTables
     }
