@@ -78,7 +78,7 @@ function closedTableKeys(records = []) {
   )
 }
 
-function mergeConcurrentTables(existingTables = [], incomingTables = [], session, removedTableIds = [], closedTablesHistory = []) {
+export function mergeConcurrentTables(existingTables = [], incomingTables = [], session, removedTableIds = [], closedTablesHistory = []) {
   const existingByKey = new Map(existingTables.map(table => [tableKey(table), table]).filter(([key]) => key))
   const removedTableKeys = new Set((Array.isArray(removedTableIds) ? removedTableIds : []).map(id => `id:${id}`))
   // Closed tables are tombstoned in the history. This blocks a delayed save
@@ -91,7 +91,9 @@ function mergeConcurrentTables(existingTables = [], incomingTables = [], session
   const incomingKeys = new Set(activeIncomingTables.map(tableKey).filter(Boolean))
   const merged = activeIncomingTables.map(incoming => {
     const current = existingByKey.get(tableKey(incoming))
-    if (!current) return incoming
+    // Só os campos alterados de uma mesa que não existe mais (fechada ou
+    // apagada em outro aparelho): não recria uma mesa pela metade, sem itens.
+    if (!current) return Array.isArray(incoming.items) ? incoming : null
 
     // A completed table is intentionally cleared; it is not a stale snapshot.
     const approval = readManagerApproval(incoming.removalApproval?.token)
@@ -101,9 +103,18 @@ function mergeConcurrentTables(existingTables = [], incomingTables = [], session
     // removedItemIds só é persistido após autorização; portanto a linha nunca
     // pode ressuscitar. Um novo lançamento recebe outro lineId e continua
     // permitido.
+    const currentByKey = new Map((Array.isArray(current.items) ? current.items : []).map(item => [itemKey(item), item]))
     const incomingItems = (Array.isArray(incoming.items) ? incoming.items : []).filter(item => {
       const key = itemKey(item)
       return !(key && currentRemoved.has(key))
+    }).map(item => {
+      // "Já enviado para a cozinha" nunca volta atrás: outro garçom com a
+      // cópia antiga do mesmo item não pode desmarcar o envio (senão o
+      // próximo "Enviar para cozinha" repetiria o pedido).
+      const previous = currentByKey.get(itemKey(item))
+      if (!previous || Number(previous.sentQty || 0) <= Number(item.sentQty || 0)) return item
+      const { sentQty, lastSentAt, lastPrintJobId, lastPrintStatus, lastPrintError, sentObservation } = previous
+      return { ...item, sentQty, lastSentAt, lastPrintJobId, lastPrintStatus, lastPrintError, sentObservation }
     })
     if (incoming.status === 'livre') {
       if (!hasManagerApproval && Array.isArray(current.items) && current.items.length) {
@@ -115,8 +126,17 @@ function mergeConcurrentTables(existingTables = [], incomingTables = [], session
 
     const explicitlyRemoved = new Set([...currentRemoved, ...(Array.isArray(incoming.removedItemIds) ? incoming.removedItemIds : [])])
     const incomingItemKeys = new Set(incomingItems.map(itemKey).filter(Boolean))
-    const missingItems = (Array.isArray(current.items) ? current.items : []).filter(item => {
+    // Junção: a mesa juntada entrega os itens à principal; não os restaurar
+    // aqui, senão o consumo fica contado duas vezes.
+    const joinedAway = incoming.status === 'juntada'
+    // Separação: os itens vindos de outra mesa (originTable) voltam para ela.
+    // Quando a mensagem informa a nova lista de mesas juntadas, a principal
+    // não recupera do banco os itens de uma mesa que não está mais junto.
+    const mergedNumbers = Array.isArray(incoming.mergedTableNumbers) ? new Set(incoming.mergedTableNumbers.map(String)) : null
+    const missingItems = joinedAway ? [] : (Array.isArray(current.items) ? current.items : []).filter(item => {
       const key = itemKey(item)
+      const origin = item?.originTable
+      if (mergedNumbers && origin !== undefined && origin !== null && origin !== '' && !mergedNumbers.has(String(origin))) return false
       return key && !incomingItemKeys.has(key) && !(hasManagerApproval && explicitlyRemoved.has(key))
     })
 
@@ -127,13 +147,40 @@ function mergeConcurrentTables(existingTables = [], incomingTables = [], session
     }
   })
 
+  for (let index = merged.length - 1; index >= 0; index -= 1) if (!merged[index]) merged.splice(index, 1)
+
   // A waiter may have loaded the screen before another waiter opened a table.
   // Keep that unrelated table rather than deleting it through a stale save.
+  // A table already in the closed history is never kept: on the Vercel two
+  // concurrent saves can run in different instances and re-insert a table
+  // that was just closed; without this check it would stay open forever.
   for (const table of existingTables) {
     const key = tableKey(table)
-    if (key && !incomingKeys.has(key) && !removedTableKeys.has(key)) merged.push(table)
+    if (key && !incomingKeys.has(key) && !removedTableKeys.has(key) && !closedKeys.has(key)) merged.push(table)
   }
   return merged
+}
+
+// Históricos só crescem pela interface (fechar mesa, parcial, fechar caixa).
+// Um aparelho com cópia antiga não pode apagar registros gravados por outro:
+// sem isso, o fechamento feito no tablet sumia do relatório e a mesa fechada
+// voltava a abrir (o registro também é a "lápide" que bloqueia a mesa).
+const historyLimits = { salesHistory: 2000, closedTablesHistory: 2000, closings: 120 }
+
+export function mergeHistory(existing = [], incoming = [], limit = 2000) {
+  const seen = new Set()
+  const merged = []
+  for (const record of [...(Array.isArray(incoming) ? incoming : []), ...(Array.isArray(existing) ? existing : [])]) {
+    if (!record || typeof record !== 'object') continue
+    const id = record.id !== undefined && record.id !== null && record.id !== '' ? String(record.id) : null
+    if (id) {
+      if (seen.has(id)) continue
+      seen.add(id)
+    }
+    merged.push(record)
+  }
+  const time = record => { const value = new Date(record?.closedAt || 0).getTime(); return Number.isFinite(value) ? value : 0 }
+  return merged.sort((a, b) => time(b) - time(a)).slice(0, limit)
 }
 
 function stateForSession(state, session) {
@@ -179,6 +226,13 @@ async function readConsolidatedState(db) {
     if (documents.length) collectionState[key] = documents
   }
 
+  // Never hand a closed table back to the devices, even if a concurrent save
+  // left it in the collection for a moment; the next save removes it.
+  if (Array.isArray(collectionState.tables)) {
+    const closedKeys = closedTableKeys(state.closedTablesHistory)
+    collectionState.tables = collectionState.tables.filter(table => !closedKeys.has(tableKey(table)))
+  }
+
   return { ...state, ...collectionState }
 }
 
@@ -213,6 +267,11 @@ export default async function handler(req, res) {
 
       const persist = async () => {
         const currentState = await readAppState(db)
+        if (!nextState.financialHistoryResetAt) {
+          for (const [key, limit] of Object.entries(historyLimits)) {
+            if (Array.isArray(nextState[key])) nextState[key] = mergeHistory(currentState[key], nextState[key], limit)
+          }
+        }
         if (session.role === 'garcom' && Array.isArray(nextState.reservations)) {
           nextState.reservations = protectWaiterReservations(currentState.reservations, nextState.reservations)
         }
@@ -230,9 +289,9 @@ export default async function handler(req, res) {
         await updateAppState(db, protectedState)
         return protectedState
       }
-      const protectedState = Array.isArray(nextState.tables)
-        ? await serializeTableWrite(persist)
-        : await persist()
+      // Toda gravação lê e mescla o estado atual; em fila, duas gravações
+      // simultâneas não leem a mesma cópia antiga.
+      const protectedState = await serializeTableWrite(persist)
 
       res.status(200).json(stateForSession(await readConsolidatedState(db), session))
       return

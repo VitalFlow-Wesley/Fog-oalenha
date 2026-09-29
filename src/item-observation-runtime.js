@@ -17,13 +17,16 @@ function currentTableNumber(drawer) {
 }
 
 function saveObservation(drawer, itemIndex, observation) {
-  const tableNumber = currentTableNumber(drawer)
-  if (!tableNumber) return false
+  // A comanda informa o id da mesa; o número no título só serve de reserva
+  // para versões antigas (mesas com nome, como "Varanda", não têm número).
+  const tableId = drawer.dataset.tableId || ''
+  const tableNumber = tableId ? '' : currentTableNumber(drawer)
+  if (!tableId && !tableNumber) return false
 
   const tables = readTables()
   let changed = false
   const nextTables = tables.map(table => {
-    if (String(table.number || '').padStart(2, '0') !== tableNumber) return table
+    if (tableId ? String(table.id) !== tableId : String(table.number || '').padStart(2, '0') !== tableNumber) return table
     if (!Array.isArray(table.items) || !table.items[itemIndex]) return table
 
     const items = table.items.map((item, index) => (

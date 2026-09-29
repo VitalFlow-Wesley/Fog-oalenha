@@ -231,7 +231,13 @@ export default function Usuarios({ users, setUsers, tables, setTables, currentUs
   function addUser(e) {
     e.preventDefault()
     if (!canManage || !form.name || !form.username || !form.password) return
-    setUsers(prev => [...prev, { id: Date.now(), ...form, active: true }])
+    // Dois acessos com o mesmo login fazem um substituir o outro no servidor.
+    const duplicated = users.some(user => user.username?.trim().toLowerCase() === form.username.trim().toLowerCase())
+    if (duplicated) {
+      showMessage('Já existe um usuário com esse login. Escolha outro login.')
+      return
+    }
+    setUsers(prev => [...prev, { id: Date.now(), ...form, name: form.name.trim(), username: form.username.trim(), active: true }])
     setForm({ name: '', username: '', password: '', role: 'garcom' })
   }
 

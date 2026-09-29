@@ -1,3 +1,6 @@
+// Mesmo formato do título da comanda no Fogão ("Mesa 5").
+const formatTableName = value => `Mesa ${value}`
+
 const TABLES_KEY = 'fogao-tables-v1'
 const initializedProductDrawers = new WeakSet()
 
@@ -22,7 +25,12 @@ function getCurrentTableNumber(drawer) {
   return source.match(/Mesa\s+(\d+)/i)?.[1]?.padStart(2, '0') || ''
 }
 
-function findTable(number) {
+// A comanda e os cartões informam o id da mesa (data-table-id). O número no
+// título fica só como reserva: mesas com nome ("Varanda", "17 KAROL") não
+// seriam encontradas por ele.
+function findTable(number, element) {
+  const tableId = element?.dataset?.tableId
+  if (tableId) return readTables().find(table => String(table.id) === tableId)
   return readTables().find(table => String(table.number || '').padStart(2, '0') === number)
 }
 
@@ -55,7 +63,7 @@ let modal
 
 function openCustomerEditor(drawer) {
   const number = getCurrentTableNumber(drawer)
-  const table = findTable(number)
+  const table = findTable(number, drawer)
   if (!table) return
 
   modal ||= createModal()
@@ -81,7 +89,7 @@ function openCustomerEditor(drawer) {
     const tables = readTables()
     let changed = false
     const nextTables = tables.map(item => {
-      if (String(item.number || '').padStart(2, '0') !== number) return item
+      if (String(item.id) !== String(table.id)) return item
       changed = true
       return { ...item, customerName: cleanName }
     })
@@ -145,7 +153,7 @@ function enhanceDrawer() {
   if (!titleRow || !title) return
 
   const number = getCurrentTableNumber(drawer)
-  const table = findTable(number)
+  const table = findTable(number, drawer)
   if (!table) return
 
   let subtitle = titleRow.querySelector('.tableCustomerSubtitle')
@@ -156,10 +164,10 @@ function enhanceDrawer() {
       subtitle.className = 'tableCustomerSubtitle'
       title.insertAdjacentElement('afterend', subtitle)
     }
-    const subtitleText = `Mesa ${table.number}`
+    const subtitleText = formatTableName(table.number)
     if (subtitle.textContent !== subtitleText) subtitle.textContent = subtitleText
   } else {
-    const defaultTitle = `Mesa ${table.number}${table.mergedTableNumbers?.length ? ` + ${table.mergedTableNumbers.join(' + ')}` : ''}`
+    const defaultTitle = `${formatTableName(table.number)}${table.mergedTableNumbers?.length ? ` + ${table.mergedTableNumbers.join(' + ')}` : ''}`
     if (title.textContent !== defaultTitle) title.textContent = defaultTitle
     subtitle?.remove()
   }
@@ -186,8 +194,9 @@ function enhanceCards() {
   document.querySelectorAll('.restaurantTableCard').forEach(card => {
     const title = card.querySelector('.tableTop strong')
     if (!title) return
+    const tableId = card.dataset.tableId
     const number = title.textContent.match(/Mesa\s+(\d+)/i)?.[1]?.padStart(2, '0')
-    const table = tables.find(item => String(item.number || '').padStart(2, '0') === number)
+    const table = tableId ? tables.find(item => String(item.id) === tableId) : tables.find(item => String(item.number || '').padStart(2, '0') === number)
     let badge = card.querySelector('.tableCustomerBadge')
 
     if (!table?.customerName) {

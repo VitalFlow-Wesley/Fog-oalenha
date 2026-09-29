@@ -288,6 +288,93 @@ export default function App() {
   const applyingRemoteRef = useRef(false)
   const lastLocalChangeRef = useRef(0)
   const pollingInFlightRef = useRef(false)
+  const saveLatestRef = useRef(null)
+  const syncProductsRef = useRef(null)
+  const productsRetryRef = useRef(null)
+  // Última versão de cada mesa sabidamente igual à do servidor. Cada
+  // salvamento envia só o que este aparelho mudou (mesas e campos), para que
+  // uma cópia antiga não desfaça "conta solicitada", junção de mesas,
+  // pessoas ou nome alterados em outro aparelho.
+  const syncedTablesRef = useRef(new Map())
+
+  function rememberSyncedTables(list, { replace = false } = {}) {
+    if (replace) syncedTablesRef.current = new Map()
+    for (const table of Array.isArray(list) ? list : []) {
+      const key = String(table?.id ?? '')
+      if (key) syncedTablesRef.current.set(key, JSON.stringify(table))
+    }
+  }
+
+  function changedTablePatches(list) {
+    const patches = []
+    for (const table of Array.isArray(list) ? list : []) {
+      const key = String(table?.id ?? '')
+      const json = JSON.stringify(table)
+      const baseJson = key ? syncedTablesRef.current.get(key) : undefined
+      if (baseJson === json) continue
+      if (!baseJson) { patches.push(table); continue }
+      let base
+      try { base = JSON.parse(baseJson) } catch { patches.push(table); continue }
+      const patch = { id: table.id, number: table.number }
+      for (const field of new Set([...Object.keys(base), ...Object.keys(table)])) {
+        if (field === 'id' || field === 'number') continue
+        if (JSON.stringify(base[field]) !== JSON.stringify(table[field])) patch[field] = table[field] === undefined ? null : table[field]
+      }
+      // Sem itens na mensagem o servidor mantém os itens atuais; ao liberar
+      // a mesa os itens precisam ir junto.
+      if (patch.status === 'livre' && !('items' in patch)) patch.items = table.items || []
+      patches.push(patch)
+    }
+    return patches
+  }
+
+  // Mesma ideia para os demais dados: só vai ao servidor o que mudou aqui.
+  const syncedJsonRef = useRef({})
+  function rememberSyncedValues(values) {
+    for (const [key, value] of Object.entries(values || {})) {
+      if (value !== undefined) syncedJsonRef.current[key] = JSON.stringify(value)
+    }
+  }
+
+  function currentSyncValues() {
+    return {
+      users,
+      settings,
+      reservations,
+      products: readStored(PRODUCTS_KEY, []),
+      salesHistory: readStored(SALES_KEY, []),
+      closings: readStored(CLOSINGS_KEY, []),
+      closedTablesHistory: readStored(CLOSED_TABLES_KEY, []),
+    }
+  }
+
+  function buildChangedPayload(values) {
+    const patches = changedTablePatches(tables)
+    const keys = currentUser?.role === 'garcom' ? ['reservations'] : Object.keys(values)
+    const payload = {}
+    for (const key of keys) {
+      if (values[key] === undefined) continue
+      if (syncedJsonRef.current[key] !== JSON.stringify(values[key])) payload[key] = values[key]
+    }
+    if (patches.length) payload.tables = patches
+    return { payload, patches }
+  }
+
+  saveLatestRef.current = (...args) => saveChangedState(...args)
+
+  function saveChangedState(values = currentSyncValues()) {
+    const { payload, patches } = buildChangedPayload(values)
+    if (!Object.keys(payload).length) return Promise.resolve(null)
+    const sent = tables.filter(table => patches.some(patch => String(patch.id) === String(table.id)))
+    const { tables: _sentTables, ...sentValues } = payload
+    return saveRemoteState(payload).then(result => {
+      if (result) {
+        rememberSyncedTables(sent)
+        rememberSyncedValues(sentValues)
+      }
+      return result
+    })
+  }
 
   useEffect(() => {
     let active = true
@@ -355,6 +442,7 @@ export default function App() {
 
     if (Array.isArray(remote.tables)) {
       const nextTables = cleanSalonTables(remote.tables)
+      rememberSyncedTables(nextTables, { replace: true })
       if (!isSameData(remote.tables, nextTables)) missingRemoteState.tables = nextTables
       if (!isSameData(localTables, nextTables)) {
         setTables(nextTables)
@@ -425,6 +513,18 @@ export default function App() {
       missingRemoteState.reservations = localReservations
     }
 
+    // O que acabou de vir do servidor passa a ser a referência do que já
+    // está sincronizado (evita reenviar a mesma coisa de volta).
+    rememberSyncedValues({
+      ...(Array.isArray(remote.users) && remote.users.length ? { users: remote.users } : {}),
+      ...(remote.settings && Object.keys(remote.settings).length ? { settings: repairData({ ...initialSettings, ...remote.settings }) } : {}),
+      ...(Array.isArray(remote.reservations) ? { reservations: remote.reservations } : {}),
+      ...(Array.isArray(remote.products) ? { products: readStored(PRODUCTS_KEY, []) } : {}),
+      ...(Array.isArray(remote.salesHistory) ? { salesHistory: readStored(SALES_KEY, []) } : {}),
+      ...(Array.isArray(remote.closings) ? { closings: readStored(CLOSINGS_KEY, []) } : {}),
+      ...(Array.isArray(remote.closedTablesHistory) ? { closedTablesHistory: readStored(CLOSED_TABLES_KEY, []) } : {}),
+    })
+
     window.setTimeout(() => {
       applyingRemoteRef.current = false
     }, 150)
@@ -446,6 +546,11 @@ export default function App() {
         if (cancelled) return
 
         const missingRemoteState = applyRemoteState(remote, { fillMissing: true })
+        // O servidor só aceita mesas e reservas vindas de um garçom; enviar o
+        // resto gerava um erro 400 inofensivo, mas ruidoso, a cada login.
+        if (currentUser.role === 'garcom') {
+          for (const key of Object.keys(missingRemoteState)) if (!['tables', 'reservations'].includes(key)) delete missingRemoteState[key]
+        }
 
         if (Object.keys(missingRemoteState).length) {
           await saveRemoteState(missingRemoteState)
@@ -513,36 +618,49 @@ export default function App() {
 
   useEffect(() => {
     if (!remoteLoadedRef.current) return
-    if (applyingRemoteRef.current) return
+    // Nada mudou em relação ao servidor (ex.: veio da sincronização): não
+    // salva. Uma edição feita logo depois de uma sincronização é detectada
+    // pela diferença e salva normalmente (antes podia ser ignorada).
+    if (!Object.keys(buildChangedPayload(currentSyncValues()).payload).length) return
     lastLocalChangeRef.current = Date.now()
-    clearTimeout(saveTimerRef.current)
+    // Um salvamento já agendado não é reiniciado a cada mudança: com vários
+    // pedidos em andamento a tela muda o tempo todo e o salvamento ficava
+    // sendo adiado. Ao disparar, ele envia o estado mais recente da tela.
+    if (saveTimerRef.current) return
     saveTimerRef.current = setTimeout(() => {
-      const products = readStored(PRODUCTS_KEY, [])
-      const salesHistory = readStored(SALES_KEY, [])
-      const closings = readStored(CLOSINGS_KEY, [])
-      const closedTablesHistory = readStored(CLOSED_TABLES_KEY, [])
-      saveRemoteState({ users, tables, settings, products, salesHistory, closings, closedTablesHistory, reservations }).catch(error => {
+      saveTimerRef.current = null
+      saveLatestRef.current().catch(error => {
         console.warn('Nao foi possivel salvar no MongoDB:', error.message)
       })
     }, 650)
-
-    return () => clearTimeout(saveTimerRef.current)
   }, [users, tables, settings, reservations])
+
+  useEffect(() => () => {
+    clearTimeout(saveTimerRef.current)
+    saveTimerRef.current = null
+  }, [])
 
   useEffect(() => {
     if (!remoteLoadedRef.current) return
     const syncProducts = () => {
-      if (applyingRemoteRef.current) return
+      // Durante a aplicação dos dados do servidor estes eventos são disparados
+      // antes de a tela receber as mesas novas: salvar aqui mandaria de volta
+      // uma cópia antiga das mesas (apagando itens lançados por outro garçom).
+      if (applyingRemoteRef.current) {
+        // Tenta de novo depois, já com as mesas atualizadas na tela (caso
+        // algo tenha mudado de verdade neste aparelho nesse meio tempo).
+        clearTimeout(productsRetryRef.current)
+        productsRetryRef.current = setTimeout(() => syncProductsRef.current?.(), 400)
+        return
+      }
+      if (!Object.keys(buildChangedPayload(currentSyncValues()).payload).length) return
       lastLocalChangeRef.current = Date.now()
-      const products = readStored(PRODUCTS_KEY, [])
-      const salesHistory = readStored(SALES_KEY, [])
-      const closings = readStored(CLOSINGS_KEY, [])
-      const closedTablesHistory = readStored(CLOSED_TABLES_KEY, [])
-      saveRemoteState({ users, tables, settings, products, salesHistory, closings, closedTablesHistory, reservations }).catch(error => {
+      saveChangedState().catch(error => {
         console.warn('Nao foi possivel salvar produtos no MongoDB:', error.message)
       })
     }
 
+    syncProductsRef.current = syncProducts
     window.addEventListener('fogao-products-updated', syncProducts)
     window.addEventListener('fogao-sales-history-updated', syncProducts)
     window.addEventListener('fogao-closings-updated', syncProducts)
@@ -597,6 +715,8 @@ export default function App() {
     const total = activeTotal + closedTablesTotal
     const informedTotal = Object.values(payments || {}).reduce((sum, value) => sum + Number(value || 0), 0)
     const nextTables = []
+    // Fechar o caixa encerra todas as mesas do salão (inclusive as juntadas).
+    const resetIds = new Set(tables.map(table => table.id).filter(id => id !== undefined && id !== null && id !== ''))
     const nextSalesHistory = [...salesRecords, ...readStored(SALES_KEY, [])].slice(0, 2000)
     const closedTableRecords = activeTables
       .map(table => buildClosedTableRecord(table, 'fechamento_caixa', {
@@ -652,8 +772,24 @@ export default function App() {
   }
 
   async function handleCloseTable(tableId) {
-    const table = tables.find(item => item.id === tableId)
-    if (!table) return null
+    const localTable = tables.find(item => item.id === tableId)
+    if (!localTable) return null
+    // Confere a mesa no servidor antes de fechar: um item que outro garçom
+    // acabou de lançar entra na conta em vez de se perder no fechamento.
+    let table = localTable
+    try {
+      const remote = await loadRemoteState()
+      const remoteTable = Array.isArray(remote?.tables) ? remote.tables.find(item => String(item.id) === String(tableId)) : null
+      if (remoteTable) {
+        const keyOf = item => item.lineId || `${item.id}-${item.observation || ''}-${item.originTable || ''}-${item.launchedByName || ''}`
+        const removed = new Set([...(remoteTable.removedItemIds || []), ...(localTable.removedItemIds || [])])
+        const localKeys = new Set((localTable.items || []).map(keyOf))
+        const extra = (remoteTable.items || []).filter(item => !localKeys.has(keyOf(item)) && !removed.has(keyOf(item)))
+        if (extra.length) table = { ...localTable, items: [...(localTable.items || []), ...extra] }
+      }
+    } catch {
+      // Sem conexão: fecha com o que está na tela, como antes.
+    }
 
     const shouldRecord = table.items?.length && tableTotal(table) > 0
     const salesRecord = shouldRecord ? buildSalesRecord(table, 'mesa_fechada', new Date()) : null
@@ -673,9 +809,10 @@ export default function App() {
     if (salesRecord) window.dispatchEvent(new Event('fogao-sales-history-updated'))
     if (closedTableRecord) window.dispatchEvent(new Event('fogao-closed-tables-updated'))
 
+    // Só a remoção desta mesa: as demais seguem como estão no servidor.
     await saveRemoteState({
       users,
-      tables: nextTables,
+      tables: [],
       removedTableIds: [...resetIds],
       settings,
       products: readStored(PRODUCTS_KEY, []),
@@ -683,6 +820,7 @@ export default function App() {
       closings: readStored(CLOSINGS_KEY, []),
       closedTablesHistory: nextClosedTablesHistory,
     })
+    rememberSyncedTables(nextTables, { replace: true })
 
     return salesRecord
   }
@@ -743,15 +881,16 @@ export default function App() {
     setTables(nextTables)
     window.dispatchEvent(new Event('fogao-sales-history-updated'))
     window.dispatchEvent(new Event('fogao-closed-tables-updated'))
-    await saveRemoteState({
+    const partialSaved = await saveRemoteState({
       users,
-      tables: nextTables,
+      tables: [nextTable],
       settings,
       products: readStored(PRODUCTS_KEY, []),
       salesHistory: nextSalesHistory,
       closings: readStored(CLOSINGS_KEY, []),
       closedTablesHistory: nextClosedTablesHistory,
     })
+    if (partialSaved) rememberSyncedTables([nextTable])
 
     // O pagamento já está gravado antes de colocar o comprovante na fila. Se
     // a POS-80 estiver indisponível, o caixa continua correto e o operador
@@ -831,7 +970,8 @@ export default function App() {
     setReservations(nextReservations)
     writeStored(TABLES_KEY, nextTables)
     writeStored(RESERVATIONS_KEY, nextReservations)
-    await saveRemoteState({ tables: nextTables, reservations: nextReservations })
+    const reservationSaved = await saveRemoteState({ tables: [movedTable], reservations: nextReservations })
+    if (reservationSaved) rememberSyncedTables([movedTable])
 
     if (requestBill) {
       const cashierPrinterName = getConfiguredPrinterName(settings, 'cashier')

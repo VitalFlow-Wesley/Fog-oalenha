@@ -12,7 +12,8 @@
     "local:dev": "node --watch local-server/server.js",
     "local:check": "node local-server/check.js",
     "local:sync:pull": "node local-server/sync-cli.js pull",
-    "local:sync:push": "node local-server/sync-cli.js push"
+    "local:sync:push": "node local-server/sync-cli.js push",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",

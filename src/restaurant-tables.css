@@ -658,3 +658,12 @@
   .restaurantSummaryGrid,
   .restaurantTablesGrid { grid-template-columns: 1fr; }
 }
+
+/* Aviso de mesa ja aberta ao adicionar */
+.tableAddDuplicate { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin: 0 0 10px; padding: 10px 12px; border-radius: 12px; background: #fdecea; color: #b72e2e; font-weight: 700; font-size: 13.5px; }
+.tableAddDuplicate .secondaryBtn { min-height: 40px; padding: 0 14px; }
+
+/* Janelas (cancelar item, juntar mesas, pagamento parcial, nova mesa) sempre
+ * acima da comanda. No celular e no tablet a comanda é uma camada com
+ * z-index 9999 e as janelas ficavam atrás dela: o toque "não fazia nada". */
+.authModalOverlay { z-index: 200000 !important; }

@@ -259,7 +259,16 @@ export default function Mesas({ tables, setTables, users, currentUser, settings,
   const isWaiterUser = currentUser?.role === 'garcom'
   const canCloseTables = ['admin', 'gerente'].includes(currentUser?.role)
 
+  const closingTableRef = useRef(false)
   const table = useMemo(() => tables.find(t => t.id === selected?.id), [tables, selected])
+  // A comanda aberta sumiu porque a mesa foi fechada em outro aparelho: avisa
+  // em vez de simplesmente desaparecer (algo lancado segundos antes pode nao
+  // ter entrado na conta).
+  useEffect(() => {
+    if (!selected || table || closingTableRef.current) return
+    setPrintNotice({ status: 'idle', message: `Mesa ${selected.number} foi fechada em outro aparelho. Se você lançou algo agora há pouco, confira com o caixa.` })
+    setSelected(null)
+  }, [selected, table]) // eslint-disable-line react-hooks/exhaustive-deps
   const summary = useMemo(() => {
     const visibleTables = tables.filter(t => t.status !== 'juntada')
     const totalTables = visibleTables.length || 1
@@ -392,10 +401,39 @@ export default function Mesas({ tables, setTables, users, currentUser, settings,
     setAddTableModalOpen(true)
   }
 
-  function addTable(event) {
+  function findTableByName(value, ignoreId, list = tables) {
+    const clean = String(value || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase('pt-BR')
+    if (!clean) return null
+    return list.find(t => {
+      if (ignoreId !== undefined && t.id === ignoreId) return false
+      if (t.status === 'juntada') return false
+      const other = String(t.number || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase('pt-BR')
+      if (other === clean) return true
+      // "5" e "05" sao a mesma mesa no salao.
+      return /^\d+$/.test(clean) && /^\d+$/.test(other) && Number(clean) === Number(other)
+    }) || null
+  }
+
+  async function addTable(event) {
     event.preventDefault()
-    const tableNumber = newTableForm.number.trim()
-    if (!tableNumber) return
+    const tableNumber = newTableForm.number.trim().replace(/\s+/g, ' ')
+    if (!tableNumber || newTableForm.checking) return
+    // Duas comandas com o mesmo nome confundem o salao e a cozinha. Se a mesa
+    // ja esta aberta, oferece abrir a existente em vez de criar outra. Confere
+    // tambem no servidor: outro garcom pode ter aberto a mesa segundos antes.
+    let existing = findTableByName(tableNumber, undefined, tables.filter(t => t.status !== 'livre'))
+    if (!existing) {
+      setNewTableForm(prev => ({ ...prev, checking: true }))
+      const remote = await loadRemoteState().catch(() => ({}))
+      const remoteTables = Array.isArray(remote?.tables) ? remote.tables.filter(t => t.status !== 'livre') : []
+      existing = findTableByName(tableNumber, undefined, remoteTables)
+      if (existing && !tables.some(t => t.id === existing.id)) setTables(prev => prev.some(t => t.id === existing.id) ? prev : [...prev, existing])
+      setNewTableForm(prev => ({ ...prev, checking: false }))
+    }
+    if (existing) {
+      setNewTableForm(prev => ({ ...prev, error: `A Mesa ${existing.number} já está aberta.`, existingId: existing.id, existingTable: existing }))
+      return
+    }
     const peopleCount = Math.max(1, Math.min(99, Number(newTableForm.peopleCount) || 1))
     // IDs must never be reused after a table closes. The server uses the
     // closed-table history to reject delayed saves from an old device.
@@ -406,6 +444,13 @@ export default function Mesas({ tables, setTables, users, currentUser, settings,
     setAddTableModalOpen(false)
     setNewTableForm({ number: '', peopleCount: 1 })
     touch()
+  }
+
+  function openExistingFromAdd() {
+    const existing = tables.find(t => t.id === newTableForm.existingId) || newTableForm.existingTable
+    setAddTableModalOpen(false)
+    setNewTableForm({ number: '', peopleCount: 1 })
+    if (existing) openTable(existing)
   }
 
   function openTable(t) {
@@ -462,12 +507,27 @@ export default function Mesas({ tables, setTables, users, currentUser, settings,
   function trackPrintJob(job, tableId) {
     setPrintNotice(job)
     return watchPrintJob(job._id, nextJob => {
-      setPrintNotice(nextJob)
+      // Não cobre outro aviso mais recente (ex.: "mesa fechada em outro aparelho").
+      setPrintNotice(previous => !previous || previous._id === nextJob._id ? nextJob : previous)
       if (tableId) {
-        setTables(prev => prev.map(t => t.id !== tableId ? t : {
-          ...t,
-          items: (t.items || []).map(item => item.lastPrintJobId === nextJob._id ? { ...item, lastPrintStatus: nextJob.status, lastPrintError: nextJob.lastError || '' } : item),
-        }))
+        // Só atualiza a mesa quando o status mudou de fato. Recriar a lista a
+        // cada consulta (a cada 1,5 s por pedido) fazia o aparelho achar que
+        // estava sempre editando: adiava o salvamento e parava de receber as
+        // mudanças dos outros garçons enquanto a impressão não terminava.
+        setTables(prev => {
+          let changed = false
+          const next = prev.map(t => {
+            if (t.id !== tableId) return t
+            const items = (t.items || []).map(item => {
+              if (item.lastPrintJobId !== nextJob._id) return item
+              if (item.lastPrintStatus === nextJob.status && (item.lastPrintError || '') === (nextJob.lastError || '')) return item
+              changed = true
+              return { ...item, lastPrintStatus: nextJob.status, lastPrintError: nextJob.lastError || '' }
+            })
+            return changed ? { ...t, items } : t
+          })
+          return changed ? next : prev
+        })
       }
     })
   }
@@ -692,7 +752,7 @@ export default function Mesas({ tables, setTables, users, currentUser, settings,
     setTables(nextTables)
     setSelected(billedTable)
     try {
-      await saveRemoteState({ tables: nextTables })
+      await saveRemoteState({ tables: [billedTable] })
     } catch (error) {
       setPrintNotice({ status: 'failed', lastError: error.message })
       return
@@ -719,6 +779,16 @@ export default function Mesas({ tables, setTables, users, currentUser, settings,
   }
 
   async function closeTable() {
+    if (closingTableRef.current) return
+    closingTableRef.current = true
+    try {
+      await closeTableNow()
+    } finally {
+      closingTableRef.current = false
+    }
+  }
+
+  async function closeTableNow() {
     if (onCloseTable) {
       await onCloseTable(selected.id)
     } else {
@@ -830,7 +900,7 @@ export default function Mesas({ tables, setTables, users, currentUser, settings,
 
       {table && (
         <div className="drawerOverlay commandOverlay">
-          <aside className="drawer commandDrawer">
+          <aside className="drawer commandDrawer" data-table-id={String(table.id)}>
             <button className="commandClose" onClick={() => setSelected(null)}><X size={24} /></button>
             <header className="commandHeader">
               <div>
@@ -911,9 +981,10 @@ export default function Mesas({ tables, setTables, users, currentUser, settings,
           <form className="authModal joinTableModal" onSubmit={addTable}>
             <div className="drawerHeader"><div><span className="eyebrow">Nova mesa</span><h2>Adicionar mesa</h2></div><button type="button" className="iconBtn" onClick={() => setAddTableModalOpen(false)}><X size={22} /></button></div>
             <p>Informe a identificação da mesa e a quantidade de pessoas.</p>
-            <label><span>Número / Identificação da Mesa</span><input value={newTableForm.number} onChange={e => setNewTableForm(prev => ({ ...prev, number: e.target.value }))} placeholder="Ex.: 14 ou 17 KAROL" autoFocus /></label>
+            <label><span>Número / Identificação da Mesa</span><input value={newTableForm.number} onChange={e => setNewTableForm(prev => ({ ...prev, number: e.target.value, error: '', existingId: undefined, existingTable: undefined }))} placeholder="Ex.: 14 ou 17 KAROL" autoFocus /></label>
+            {newTableForm.error && <div className="tableAddDuplicate" role="alert"><span>{newTableForm.error}</span><button type="button" className="secondaryBtn" onClick={openExistingFromAdd}>Abrir mesa existente</button></div>}
             <label><span>Quantidade de Pessoas</span><input type="number" min="1" max="99" value={newTableForm.peopleCount} onChange={e => setNewTableForm(prev => ({ ...prev, peopleCount: e.target.value }))} /></label>
-            <div className="actionsRow"><button className="primaryBtn" type="submit" disabled={!newTableForm.number.trim()}>Confirmar mesa</button><button className="secondaryBtn" type="button" onClick={() => setAddTableModalOpen(false)}>Cancelar</button></div>
+            <div className="actionsRow"><button className="primaryBtn" type="submit" disabled={!newTableForm.number.trim() || newTableForm.checking}>{newTableForm.checking ? 'Verificando...' : 'Confirmar mesa'}</button><button className="secondaryBtn" type="button" onClick={() => setAddTableModalOpen(false)}>Cancelar</button></div>
           </form>
         </div>
       )}

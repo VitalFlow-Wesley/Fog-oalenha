@@ -16,7 +16,7 @@ export default function TableCard({ table, onOpen }) {
   const joinedNumbers = table.mergedTableNumbers?.length ? ` + ${table.mergedTableNumbers.join(' + ')}` : ''
 
   return (
-    <button className={`tableCard restaurantTableCard ${status}`} onClick={() => onOpen(table)}>
+    <button className={`tableCard restaurantTableCard ${status}`} data-table-id={String(table.id)} onClick={() => onOpen(table)}>
       <div className="tableTop restaurantTableTop">
         <div className="restaurantTableIdentification">
           <strong>Mesa {table.number}{joinedNumbers}</strong>
