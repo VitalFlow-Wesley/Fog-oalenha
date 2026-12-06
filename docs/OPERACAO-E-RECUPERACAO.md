@@ -19,6 +19,16 @@ Não é necessário trocar nada. Continue usando o endereço local. A rede Wi-Fi
 3. Execute `iniciar-local.ps1`.
 4. As mesas permanecem no MongoDB local.
 
+## Diagnóstico completo
+
+Para ver como o sistema está rodando de fato neste computador (processos, porta 3000, firewall, rede, MongoDB, impressora da cozinha e últimos logs):
+
+```powershell
+.\scripts\windows\coletar-diagnostico.ps1
+```
+
+O relatório fica em `.local-runtime\diagnostico.txt`. Ele não inclui senhas, tokens nem endereços de banco.
+
 ## Backup
 
 ```powershell
