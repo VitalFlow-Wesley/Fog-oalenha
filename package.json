@@ -9,7 +9,7 @@
     "preview": "vite preview --host 0.0.0.0",
     "local:build": "vite build",
     "local:start": "node local-server/server.js",
-    "local:dev": "node --watch local-server/server.js",
+    "local:dev": "node --watch local-server/app.js",
     "local:check": "node local-server/check.js",
     "local:sync:pull": "node local-server/sync-cli.js pull",
     "local:sync:push": "node local-server/sync-cli.js push",

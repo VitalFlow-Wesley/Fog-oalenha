@@ -11,7 +11,31 @@
     <title>Fogão a Lenha</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"><div id="bootMsg" style="font:16px/1.5 sans-serif;padding:24px;color:#444">Carregando o sistema...</div></div>
+    <script>
+      // Se o sistema nao abrir (navegador antigo, arquivo que nao carregou, erro),
+      // mostra o motivo na tela em vez de uma pagina em branco. Sai sozinho quando o app abre.
+      (function () {
+        var notes = [];
+        function render(title) {
+          var box = document.getElementById('bootMsg');
+          if (!box) return;
+          var html = '<strong style="color:#b3261e">' + title + '</strong><br><br>' +
+            'Tire uma foto desta tela e envie ao suporte.<br><br>' +
+            '<small style="word-break:break-all">' + notes.join('<br>') + '<br>Navegador: ' + (navigator.userAgent || '') + '</small>';
+          box.innerHTML = html;
+        }
+        window.addEventListener('error', function (e) {
+          var target = e.target || {};
+          var what = target.src || target.href;
+          notes.push(what ? 'Nao carregou: ' + what : 'Erro: ' + (e.message || 'desconhecido') + (e.filename ? ' (' + e.filename + ':' + e.lineno + ')' : ''));
+          render('O sistema nao conseguiu abrir.');
+        }, true);
+        setTimeout(function () {
+          if (document.getElementById('bootMsg')) render('O sistema esta demorando para abrir.');
+        }, 10000);
+      })();
+    </script>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

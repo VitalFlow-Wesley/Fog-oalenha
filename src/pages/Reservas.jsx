@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { CalendarClock, CheckCircle2, ChefHat, ClipboardList, Plus, ReceiptText, Search, ShoppingBag, Table2, Trash2, XCircle } from 'lucide-react'
 import { products as defaultProducts } from '../data/mockData.js'
 import { repairData, repairText } from '../text-normalizer.js'
-import { enqueuePrintJob, watchPrintJob } from '../services/printQueueApi.js'
+import { enqueuePrintJob, fetchLatestReprint, fetchPrintJob, retryPrintJob } from '../services/printQueueApi.js'
 
 const PRODUCTS_KEY = 'fogao-products-v1'
 
@@ -16,6 +16,19 @@ function readProducts() {
 function money(value) { return `R$ ${Number(value || 0).toFixed(2).replace('.', ',')}` }
 function total(reservation) { return (reservation.items || []).reduce((sum, item) => sum + Number(item.price || 0) * Number(item.qty || 0), 0) }
 function timeLabel(value) { return value ? new Date(value).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : 'Sem horário' }
+const FINAL_PRINT_STATUS = ['printed', 'cancelled']
+const PRINT_POLL_MS = 3000
+
+function printStatusLabel(reservation) {
+  switch (reservation.kitchenPrintStatus) {
+    case 'printed': return 'Impresso na cozinha'
+    case 'failed': return `Falhou: ${reservation.kitchenPrintError || 'verifique a impressora'}`
+    case 'cancelled': return 'Impressão cancelada'
+    case 'processing': return 'Imprimindo...'
+    default: return 'Aguardando impressão'
+  }
+}
+
 function reservationHistoryLabel(reservation) {
   if (reservation.status === 'cancelada') return `Cancelada · ${reservation.closeReason || 'Sem motivo informado'}`
   if (reservation.status === 'nao_compareceu') return `Cliente não compareceu · ${reservation.closeReason || 'Sem motivo informado'}`
@@ -24,7 +37,7 @@ function reservationHistoryLabel(reservation) {
   return 'Encerrada'
 }
 
-export default function Reservas({ reservations = [], setReservations, tables = [], currentUser, onActivate, onPersistReservations }) {
+export default function Reservas({ reservations = [], setReservations, tables = [], currentUser, onActivate, onPersistReservations, onPatchReservation }) {
   const [form, setForm] = useState({ customerName: '', scheduledAt: '', type: 'mesa', peopleCount: 1, note: '' })
   const [draftItems, setDraftItems] = useState([])
   const [message, setMessage] = useState('')
@@ -36,6 +49,59 @@ export default function Reservas({ reservations = [], setReservations, tables = 
   const activeReservations = reservations.filter(item => item.status === 'agendada')
   const history = reservations.filter(item => item.status !== 'agendada')
   const visibleProducts = products.filter(product => product.name.toLocaleLowerCase('pt-BR').includes(productSearch.trim().toLocaleLowerCase('pt-BR')))
+
+  // O status da impressão é conferido no servidor enquanto o job não terminar,
+  // sem prazo de desistência e mesmo depois de recarregar a página. Antes, a
+  // consulta parava após 60 s e a reserva ficava para sempre em "Aguardando
+  // impressão", mesmo com o pedido já impresso na cozinha.
+  const reservationsRef = useRef(reservations)
+  reservationsRef.current = reservations
+  const patchRef = useRef(null)
+  patchRef.current = async (id, patch) => {
+    if (onPatchReservation) return onPatchReservation(id, patch)
+    const next = reservationsRef.current.map(item => item.id === id ? { ...item, ...patch } : item)
+    return saveReservations(next)
+  }
+  const hasOpenPrint = reservations.some(item => item.kitchenPrintJobId && !FINAL_PRINT_STATUS.includes(item.kitchenPrintStatus))
+  useEffect(() => {
+    if (!hasOpenPrint) return undefined
+    let stopped = false
+    let busy = false
+    let tick = 0
+    async function refresh() {
+      if (stopped || busy) return
+      busy = true
+      tick++
+      try {
+        const open = reservationsRef.current.filter(item => item.kitchenPrintJobId && !FINAL_PRINT_STATUS.includes(item.kitchenPrintStatus))
+        for (const item of open) {
+          // Falhas já registradas só são reconferidas de vez em quando (a cada ~15 s).
+          if (item.kitchenPrintStatus === 'failed' && tick > 1 && tick % 5 !== 0) continue
+          let job = await fetchPrintJob(item.kitchenPrintJobId).catch(() => null)
+          if (stopped || !job?.status) continue
+          // Reimpressão feita depois (ex.: na aba Pedidos) vale mais que a falha do primeiro envio.
+          if (job.status === 'failed') {
+            const reprint = await fetchLatestReprint(item.kitchenPrintJobId).catch(() => null)
+            if (reprint?._id) job = reprint
+          }
+          if (job._id === item.kitchenPrintJobId && job.status === item.kitchenPrintStatus) continue
+          await patchRef.current(item.id, { kitchenPrintJobId: job._id, kitchenPrintStatus: job.status, kitchenPrintError: job.lastError || '' }).catch(() => {})
+        }
+      } finally { busy = false }
+    }
+    refresh()
+    const timer = window.setInterval(refresh, PRINT_POLL_MS)
+    return () => { stopped = true; window.clearInterval(timer) }
+  }, [hasOpenPrint])
+
+  async function retryKitchen(reservation) {
+    if (!reservation.kitchenPrintJobId) return
+    try {
+      await retryPrintJob(reservation.kitchenPrintJobId)
+      await patchRef.current(reservation.id, { kitchenPrintStatus: 'pending', kitchenPrintError: '' })
+      setMessage('Impressão reenviada para a fila da cozinha.')
+    } catch (error) { setMessage(error.message || 'Não foi possível reenviar a impressão.') }
+  }
 
   function addProduct(product) {
     setDraftItems(items => {
@@ -101,13 +167,7 @@ export default function Reservas({ reservations = [], setReservations, tables = 
         reservation: { customerName: reservation.customerName, scheduledAt: reservation.scheduledAt, type: reservation.type, note: reservation.note || '' },
         dedupeKey: `reservation-kitchen-${reservation.id}`,
       })
-      const sentReservations = reservations.map(item => item.id === reservation.id ? { ...item, kitchenSent: true, kitchenSentAt: new Date().toISOString(), kitchenPrintJobId: queued._id, kitchenPrintStatus: queued.status } : item)
-      await saveReservations(sentReservations)
-      watchPrintJob(queued._id, job => {
-        if (!job?.status || !['printed', 'failed'].includes(job.status)) return
-        const next = sentReservations.map(item => item.id === reservation.id ? { ...item, kitchenPrintStatus: job.status, kitchenPrintError: job.lastError || '' } : item)
-        saveReservations(next).catch(() => {})
-      })
+      await patchRef.current(reservation.id, { kitchenSent: true, kitchenSentAt: new Date().toISOString(), kitchenPrintJobId: queued._id, kitchenPrintStatus: queued.status, kitchenPrintError: '' })
       setMessage(`Reserva enviada para preparo. Job ${queued._id} está na fila da cozinha.`)
     } catch (error) { setMessage(error.message || 'Não foi possível enviar a reserva para a cozinha.') }
     finally { setSendingKitchenId('') }
@@ -134,7 +194,7 @@ export default function Reservas({ reservations = [], setReservations, tables = 
         <div className="reservationDraft">{draftItems.length ? draftItems.map((item, index) => <div key={item.lineId}><span>{item.name}</span><button type="button" onClick={() => changeDraftQty(index, -1)}>−</button><strong>{item.qty}x</strong><button type="button" onClick={() => changeDraftQty(index, 1)}>+</button><b>{money(item.price * item.qty)}</b></div>) : <p>Nenhum item escolhido.</p>}<strong>Total reservado: {money(total({ items: draftItems }))}</strong></div>
         <button className="primaryBtn" type="submit"><CalendarClock size={17} /> Salvar reserva</button>
       </form>
-      <section className="reservationPanel"><div className="panelHeading"><ClipboardList size={20} /><h2>Reservas agendadas</h2></div>{activeReservations.length ? activeReservations.map(reservation => <article className="reservationCard" key={reservation.id}><div className="reservationCardTitle"><div><strong>{reservation.customerName}</strong><span>{reservation.type === 'retirada' ? 'Retirada' : 'Mesa'} · {timeLabel(reservation.scheduledAt)}</span></div><b>{money(total(reservation))}</b></div><p>{reservation.items.map(item => `${item.qty}x ${item.name}`).join(' · ')}</p>{reservation.note && <small>Obs.: {reservation.note}</small>}{reservation.kitchenPrintStatus && <small className={`reservationPrintStatus ${reservation.kitchenPrintStatus}`}>{reservation.kitchenPrintStatus === 'printed' ? 'Impresso na cozinha' : reservation.kitchenPrintStatus === 'failed' ? `Falhou: ${reservation.kitchenPrintError || 'verifique a impressora'}` : 'Aguardando impressão'}</small>}<div className="reservationActions"><button type="button" onClick={() => sendKitchen(reservation)} disabled={reservation.kitchenSent || sendingKitchenId === reservation.id}>{reservation.kitchenSent ? <CheckCircle2 size={16} /> : <ChefHat size={16} />}{reservation.kitchenSent ? ' Enviado para cozinha' : sendingKitchenId === reservation.id ? ' Enviando...' : ' Enviar para cozinha'}</button>{reservation.type === 'mesa' && <><select value={targetByReservation[reservation.id] || ''} onChange={event => setTargetByReservation({ ...targetByReservation, [reservation.id]: event.target.value })}><option value="">Escolha a mesa…</option>{tables.filter(table => table.status !== 'juntada').map(table => <option key={table.id} value={table.number}>Mesa {table.number}</option>)}</select><button type="button" onClick={() => transfer(reservation)}><Table2 size={16} /> Confirmar transferência</button></>}<button type="button" onClick={() => requestBill(reservation)}><ReceiptText size={16} /> Solicitar conta</button>{canManage && <><button type="button" className="dangerOutline" onClick={() => closeReservation(reservation, 'cancelada')}><XCircle size={16} /> Cancelar</button><button type="button" className="dangerOutline" onClick={() => closeReservation(reservation, 'nao_compareceu')}><Trash2 size={16} /> Fechar cliente</button></>}</div></article>) : <div className="reservationEmpty"><ShoppingBag size={28} /> Nenhuma reserva pendente.</div>}</section>
+      <section className="reservationPanel"><div className="panelHeading"><ClipboardList size={20} /><h2>Reservas agendadas</h2></div>{activeReservations.length ? activeReservations.map(reservation => <article className="reservationCard" key={reservation.id}><div className="reservationCardTitle"><div><strong>{reservation.customerName}</strong><span>{reservation.type === 'retirada' ? 'Retirada' : 'Mesa'} · {timeLabel(reservation.scheduledAt)}</span></div><b>{money(total(reservation))}</b></div><p>{reservation.items.map(item => `${item.qty}x ${item.name}`).join(' · ')}</p>{reservation.note && <small>Obs.: {reservation.note}</small>}{reservation.kitchenPrintStatus && <small className={`reservationPrintStatus ${reservation.kitchenPrintStatus}`}>{printStatusLabel(reservation)}{reservation.kitchenPrintStatus === 'failed' && <> · <button type="button" className="linkBtn" onClick={() => retryKitchen(reservation)}>tentar de novo</button></>}</small>}<div className="reservationActions"><button type="button" onClick={() => sendKitchen(reservation)} disabled={reservation.kitchenSent || sendingKitchenId === reservation.id}>{reservation.kitchenSent ? <CheckCircle2 size={16} /> : <ChefHat size={16} />}{reservation.kitchenSent ? ' Enviado para cozinha' : sendingKitchenId === reservation.id ? ' Enviando...' : ' Enviar para cozinha'}</button>{reservation.type === 'mesa' && <><select value={targetByReservation[reservation.id] || ''} onChange={event => setTargetByReservation({ ...targetByReservation, [reservation.id]: event.target.value })}><option value="">Escolha a mesa…</option>{tables.filter(table => table.status !== 'juntada').map(table => <option key={table.id} value={table.number}>Mesa {table.number}</option>)}</select><button type="button" onClick={() => transfer(reservation)}><Table2 size={16} /> Confirmar transferência</button></>}<button type="button" onClick={() => requestBill(reservation)}><ReceiptText size={16} /> Solicitar conta</button>{canManage && <><button type="button" className="dangerOutline" onClick={() => closeReservation(reservation, 'cancelada')}><XCircle size={16} /> Cancelar</button><button type="button" className="dangerOutline" onClick={() => closeReservation(reservation, 'nao_compareceu')}><Trash2 size={16} /> Fechar cliente</button></>}</div></article>) : <div className="reservationEmpty"><ShoppingBag size={28} /> Nenhuma reserva pendente.</div>}</section>
     </div>
     {canManage && history.length > 0 && <section className="reservationPanel reservationHistory"><div className="panelHeading"><ClipboardList size={20} /><h2>Histórico de reservas</h2></div>{history.slice(0, 12).map(reservation => <div className="reservationHistoryRow" key={reservation.id}><strong>{reservation.customerName}</strong><span>{reservationHistoryLabel(reservation)}</span><small>{reservation.activatedBy || reservation.closedBy || '-'}</small></div>)}</section>}
   </div>

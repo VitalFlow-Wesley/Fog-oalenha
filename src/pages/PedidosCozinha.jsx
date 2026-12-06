@@ -167,7 +167,7 @@ async function executeThermalPrint(order, currentUser, settings) {
   }
 }
 
-export default function PedidosCozinha({ tables, reservations = [], currentUser, settings }) {
+export default function PedidosCozinha({ tables, reservations = [], currentUser, settings, onPatchReservation }) {
   const [activeSector, setActiveSector] = useState('todos')
   const [search, setSearch] = useState('')
   const [period, setPeriod] = useState('Hoje')
@@ -248,7 +248,7 @@ export default function PedidosCozinha({ tables, reservations = [], currentUser,
       alert('Não foi possível localizar a comanda original.')
       return
     }
-    await enqueuePrintJob({
+    const queued = await enqueuePrintJob({
       type: original.type,
       kind: original.kind === 'reservation' ? 'reservation' : 'reprint',
       title: `REIMPRESSÃO — ${original.title || 'PEDIDO DE PREPARO'}`,
