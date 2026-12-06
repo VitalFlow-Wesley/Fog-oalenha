@@ -1,20 +1,18 @@
-import { MongoClient, ObjectId } from 'mongodb'
+import { ObjectId } from 'mongodb'
 import { readSession } from '../lib/auth.js'
+import { getDb } from '../lib/mongo.js'
 
-const uri = process.env.MONGODB_URI
-const dbName = process.env.MONGODB_DB || 'fogao_a_lenha'
 const collectionName = process.env.PRINT_JOBS_COLLECTION || 'print_queue'
 const agentToken = process.env.PRINT_AGENT_TOKEN || ''
-let cachedClient = null
+let indexReady = null
 
-async function getDatabase() {
-  if (!uri) throw new Error('MONGODB_URI não configurada no ambiente.')
-  if (!cachedClient) { cachedClient = new MongoClient(uri); await cachedClient.connect() }
-  return cachedClient.db(dbName)
-}
+// Usa a conexão compartilhada (com tolerância e novas tentativas) e cria o
+// índice uma única vez, em vez de a cada requisição.
+async function getDatabase() { return getDb() }
 async function getCollection() {
   const collection = (await getDatabase()).collection(collectionName)
-  await collection.createIndex({ dedupeKey: 1 }, { unique: true })
+  indexReady ||= collection.createIndex({ dedupeKey: 1 }, { unique: true }).catch(error => { indexReady = null; throw error })
+  await indexReady
   return collection
 }
 function allowCors(res) {

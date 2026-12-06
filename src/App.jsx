@@ -281,6 +281,8 @@ export default function App() {
   const [users, setUsers] = useState(() => readStored(USERS_KEY, initialUsers))
   const [settings, setSettings] = useState(() => ({ ...initialSettings, ...readStored(SETTINGS_KEY, initialSettings) }))
   const [reservations, setReservations] = useState(() => readStored(RESERVATIONS_KEY, []))
+  const latestReservationsRef = useRef(reservations)
+  latestReservationsRef.current = reservations
   const [currentUser, setCurrentUser] = useState(() => getSavedSession(readStored(USERS_KEY, initialUsers)))
   const [runtimeConfig, setRuntimeConfig] = useState({ mode: 'online', label: 'Sistema online', onlineUrl: window.location.origin, localUrl: '' })
   const remoteLoadedRef = useRef(false)
@@ -988,10 +990,21 @@ export default function App() {
 
   async function persistReservations(nextReservations) {
     lastLocalChangeRef.current = Date.now()
+    latestReservationsRef.current = nextReservations
     setReservations(nextReservations)
     writeStored(RESERVATIONS_KEY, nextReservations)
     await saveRemoteState({ reservations: nextReservations })
     return nextReservations
+  }
+
+  // Altera uma reserva sobre a lista MAIS RECENTE (e não sobre uma cópia tirada
+  // quando a impressão começou), para que o retorno da impressora nunca desfaça
+  // reservas criadas ou alteradas enquanto o pedido estava na fila.
+  async function patchReservation(id, patch) {
+    const base = latestReservationsRef.current
+    if (!base.some(item => item.id === id)) return base
+    const next = base.map(item => item.id === id ? { ...item, ...patch } : item)
+    return persistReservations(next)
   }
 
   if (!currentUser) return <Login onLogin={handleLogin} runtimeConfig={runtimeConfig} />
@@ -1002,7 +1015,7 @@ export default function App() {
       <main className="content">
         {page === 'dashboard' && <Dashboard tables={tables} setPage={setPage} />}
         {page === 'mesas' && <Mesas tables={tables} setTables={setTables} users={users} currentUser={currentUser} settings={settings} onCloseTable={handleCloseTable} onPartialCloseTable={handlePartialCloseTable} />}
-        {page === 'reservas' && <Reservas reservations={reservations} setReservations={setReservations} tables={tables} currentUser={currentUser} onActivate={activateReservation} onPersistReservations={persistReservations} />}
+        {page === 'reservas' && <Reservas reservations={reservations} setReservations={setReservations} tables={tables} currentUser={currentUser} onActivate={activateReservation} onPersistReservations={persistReservations} onPatchReservation={patchReservation} />}
         {page === 'pedidos-cozinha' && <PedidosCozinha tables={tables} reservations={reservations} currentUser={currentUser} settings={settings} />}
         {page === 'relatorios' && <Relatorios tables={tables} settings={settings} currentUser={currentUser} />}
         {page === 'fechamento' && <Fechamento tables={tables} currentUser={currentUser} settings={settings} onCloseCash={handleCloseCash} />}
