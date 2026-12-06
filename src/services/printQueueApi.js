@@ -54,6 +54,10 @@ export async function fetchPrintJob(id) {
   return requestPrintQueue(`?id=${encodeURIComponent(id)}`)
 }
 
+export async function fetchLatestReprint(id) {
+  return requestPrintQueue(`?reprintOf=${encodeURIComponent(id)}`)
+}
+
 export async function retryPrintJob(id) {
   return updatePrintJobStatus(id, 'pending')
 }

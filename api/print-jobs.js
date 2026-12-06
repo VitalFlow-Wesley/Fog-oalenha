@@ -25,6 +25,7 @@ function authorized(req, roles = []) {
   const session = readSession(req)
   return Boolean(session && (!roles.length || roles.includes(session.role)))
 }
+const isJobId = value => /^[a-f0-9]{24}$/i.test(String(value || ''))
 function parseBody(req) { return typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {}) }
 function serialize(job) { return job ? { ...job, _id: String(job._id) } : null }
 function statusOf(status) { return status === 'printing' ? 'processing' : status === 'error' ? 'failed' : status }
@@ -92,6 +93,7 @@ export default async function handler(req, res) {
         reservation: body.reservation && typeof body.reservation === 'object' ? body.reservation : null,
         closing: body.closing && typeof body.closing === 'object' ? body.closing : null,
         report: body.report && typeof body.report === 'object' ? body.report : null,
+        originalJobId: isJobId(body.originalJobId) ? String(body.originalJobId) : '',
         sourceDevice: String(body.sourceDevice || ''), attempts: 0, lastError: '', agentId: '',
         createdAt: new Date(), updatedAt: new Date(), startedAt: null, printedAt: null,
       }
@@ -106,6 +108,13 @@ export default async function handler(req, res) {
     }
     if (!authorized(req)) return res.status(401).json({ error: 'Agente de impressão não autorizado.' })
     if (req.method === 'GET') {
+      // Reimpressão mais recente de um job (a reimpressão cria um job novo; o original continua "falhou").
+      const reprintOf = String(req.query.reprintOf || '')
+      if (reprintOf) {
+        if (!isJobId(reprintOf)) return res.status(400).json({ error: 'Identificador inválido.' })
+        const latest = await collection.find({ $or: [{ originalJobId: reprintOf }, { dedupeKey: { $regex: `^reprint-${reprintOf}-` } }] }).sort({ createdAt: -1 }).limit(1).toArray()
+        return res.status(200).json(serialize(latest[0] || null))
+      }
       const id = String(req.query.id || '')
       if (id) {
         if (!ObjectId.isValid(id)) return res.status(400).json({ error: 'Identificador inválido.' })

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { CalendarClock, CheckCircle2, ChefHat, ClipboardList, Plus, ReceiptText, Search, ShoppingBag, Table2, Trash2, XCircle } from 'lucide-react'
 import { products as defaultProducts } from '../data/mockData.js'
 import { repairData, repairText } from '../text-normalizer.js'
-import { enqueuePrintJob, fetchPrintJob, retryPrintJob } from '../services/printQueueApi.js'
+import { enqueuePrintJob, fetchLatestReprint, fetchPrintJob, retryPrintJob } from '../services/printQueueApi.js'
 
 const PRODUCTS_KEY = 'fogao-products-v1'
 
@@ -16,7 +16,7 @@ function readProducts() {
 function money(value) { return `R$ ${Number(value || 0).toFixed(2).replace('.', ',')}` }
 function total(reservation) { return (reservation.items || []).reduce((sum, item) => sum + Number(item.price || 0) * Number(item.qty || 0), 0) }
 function timeLabel(value) { return value ? new Date(value).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : 'Sem horário' }
-const FINAL_PRINT_STATUS = ['printed', 'failed', 'cancelled']
+const FINAL_PRINT_STATUS = ['printed', 'cancelled']
 const PRINT_POLL_MS = 3000
 
 function printStatusLabel(reservation) {
@@ -67,15 +67,25 @@ export default function Reservas({ reservations = [], setReservations, tables = 
     if (!hasOpenPrint) return undefined
     let stopped = false
     let busy = false
+    let tick = 0
     async function refresh() {
       if (stopped || busy) return
       busy = true
+      tick++
       try {
         const open = reservationsRef.current.filter(item => item.kitchenPrintJobId && !FINAL_PRINT_STATUS.includes(item.kitchenPrintStatus))
         for (const item of open) {
-          const job = await fetchPrintJob(item.kitchenPrintJobId).catch(() => null)
-          if (stopped || !job?.status || job.status === item.kitchenPrintStatus) continue
-          await patchRef.current(item.id, { kitchenPrintStatus: job.status, kitchenPrintError: job.lastError || '' }).catch(() => {})
+          // Falhas já registradas só são reconferidas de vez em quando (a cada ~15 s).
+          if (item.kitchenPrintStatus === 'failed' && tick > 1 && tick % 5 !== 0) continue
+          let job = await fetchPrintJob(item.kitchenPrintJobId).catch(() => null)
+          if (stopped || !job?.status) continue
+          // Reimpressão feita depois (ex.: na aba Pedidos) vale mais que a falha do primeiro envio.
+          if (job.status === 'failed') {
+            const reprint = await fetchLatestReprint(item.kitchenPrintJobId).catch(() => null)
+            if (reprint?._id) job = reprint
+          }
+          if (job._id === item.kitchenPrintJobId && job.status === item.kitchenPrintStatus) continue
+          await patchRef.current(item.id, { kitchenPrintJobId: job._id, kitchenPrintStatus: job.status, kitchenPrintError: job.lastError || '' }).catch(() => {})
         }
       } finally { busy = false }
     }

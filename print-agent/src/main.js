@@ -1,6 +1,6 @@
 import { app, BrowserWindow, ipcMain } from 'electron'
 import Store from 'electron-store'
-import net from 'node:net'
+import { checkKitchenPaperOut, sendToKitchenPrinter } from './kitchen-socket.js'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -296,31 +296,6 @@ function paperProblem(status) {
   return ['PAPER_OUT', 'PAPER OUT', 'OUT_OF_PAPER', 'OUT OF PAPER', 'PAPER_EMPTY', 'PAPER EMPTY', 'PAPER_JAM', 'PAPER JAM'].some(signal => text.includes(signal))
 }
 
-async function kitchenPaperOut(host, port) {
-  // ESC/POS DLE EOT 4 consulta o sensor de papel. Algumas impressoras TCP não
-  // respondem a esse comando; nesse caso null significa "status indisponível",
-  // jamais "tem papel".
-  return new Promise(resolve => {
-    const socket = net.createConnection({ host, port })
-    let settled = false
-    const finish = value => {
-      if (settled) return
-      settled = true
-      clearTimeout(timeout)
-      socket.destroy()
-      resolve(value)
-    }
-    const timeout = setTimeout(() => finish(null), 700)
-    socket.on('connect', () => socket.write(Buffer.from([0x10, 0x04, 0x04])))
-    socket.on('data', data => {
-      const status = data?.[0]
-      // Bit 3 do retorno DLE EOT 4 indica fim do papel em ESC/POS compatível.
-      finish(Number.isInteger(status) ? Boolean(status & 0x08) : null)
-    })
-    socket.on('error', () => finish(null))
-  })
-}
-
 async function printCashier(job) {
   const jobTag = `job=${job._id || job.dedupeKey || '-'}`
   if (store.get('simulationMode')) {
@@ -402,7 +377,7 @@ async function printKitchen(job) {
   const port = Number(store.get('kitchenPrinterPort') || 9100)
   if (!host) throw new Error('IP da impressora da cozinha não configurado.')
 
-  const paperOut = await kitchenPaperOut(host, port)
+  const paperOut = await checkKitchenPaperOut(host, port)
   if (paperOut === true) throw new Error('Impressora da cozinha sem papel.')
   if (paperOut === false) emitStatus(`${jobTag} cozinha paper=ok`)
   else emitStatus(`${jobTag} cozinha paper=status-indisponivel`, 'warning')
@@ -411,29 +386,9 @@ async function printKitchen(job) {
   emitStatus(`${jobTag} setor=cozinha method=raw target=${host}:${port}`)
   emitStatus(`${jobTag} connected: connecting`)
 
-  await new Promise((resolve, reject) => {
-    const socket = net.createConnection({ host, port })
-    const timeout = setTimeout(() => {
-      socket.destroy()
-      reject(new Error('Tempo esgotado ao conectar na impressora da cozinha.'))
-    }, 5000)
-
-    socket.on('connect', () => {
-      emitStatus(`${jobTag} connected`)
-      emitStatus(`${jobTag} sent: ESC/POS`)
-      socket.write(payload, error => {
-        clearTimeout(timeout)
-        socket.end()
-        if (error) reject(error)
-        else resolve()
-      })
-    })
-
-    socket.on('error', error => {
-      clearTimeout(timeout)
-      reject(error)
-    })
-  })
+  await sendToKitchenPrinter(host, port, payload, { log: message => emitStatus(`${jobTag} ${message}`, 'warning') })
+  emitStatus(`${jobTag} connected`)
+  emitStatus(`${jobTag} sent: ESC/POS`)
 
   return `${host}:${port}`
 }
