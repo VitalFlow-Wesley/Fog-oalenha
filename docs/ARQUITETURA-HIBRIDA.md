@@ -12,7 +12,8 @@
 ### Local
 
 - O mesmo frontend compilado é servido pelo computador do caixa.
-- `local-server/server.js` adapta as mesmas funções em `api/` para Express.
+- `local-server/server.js` é o supervisor: inicia `local-server/app.js` e o reinicia se cair.
+- `local-server/app.js` adapta as mesmas funções em `api/` para Express.
 - MongoDB Community Edition em `127.0.0.1:27017`.
 - Celulares acessam `http://IP-DO-CAIXA:3000` pela rede Wi-Fi.
 - A fila de impressão também fica no MongoDB local.

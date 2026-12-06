@@ -24,7 +24,8 @@ process.env.LOCAL_MODE ||= 'true'
 process.env.COOKIE_SECURE ||= 'false'
 process.env.MONGODB_URI ||= 'mongodb://127.0.0.1:27017/fogao_a_lenha'
 process.env.MONGODB_DB ||= 'fogao_a_lenha'
-process.env.MONGODB_SERVER_SELECTION_TIMEOUT_MS ||= '3000'
+process.env.MONGODB_SERVER_SELECTION_TIMEOUT_MS ||= '10000'
+process.env.MONGODB_CONNECT_RETRIES ||= '2'
 process.env.APP_AUTH_SECRET ||= crypto.createHash('sha256').update(`fogao-local-${process.env.MONGODB_DB}`).digest('base64url')
 
 export function assertLocalConfiguration() {
